@@ -940,6 +940,18 @@ def test_jpeg_progressive():
         run_cmd([BIN, "--headless", "--width", "200", "--height", "100", "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
         assert Image.open(png).convert("RGB").getpixel((20, 20)) != (255, 255, 255), "truncated progressive JPEG not drawn"
     print("[PASS] JPEG: progressive (SOF2) equals baseline for 4:4:4, 4:2:0, 4:2:2, gray, restart intervals; truncated file draws")
+def test_grid_minmax_min_function():
+    # repeat(auto-fill, minmax(min(100%, 17rem), 1fr)) must give the same columns as minmax(17rem, 1fr):
+    # the comma inside min() is not the minmax() separator.
+    def page(track):
+        cells = "".join(f'<div style="height:30px;background:#c33">{i}</div>' for i in range(6))
+        return ("<!DOCTYPE html><body style='margin:0'><div style='width:900px;display:grid;gap:10px;"
+                f"grid-template-columns:repeat(auto-fill,{track})'>{cells}</div>")
+    a = _shot_html(page("minmax(17rem,1fr)"), 900, 100)
+    assert a.getpixel((5, 5)) == (204, 51, 51) and a.getpixel((5, 45)) == (204, 51, 51), "reference grid has 2 rows"
+    assert a.getpixel((298, 5)) == (255, 255, 255), "reference grid has a gap"
+    _same(a, _shot_html(page("minmax(min(100%,17rem),1fr)"), 900, 100), "min() inside minmax()")
+    print("[PASS] grid: minmax(min(100%,17rem),1fr) equals minmax(17rem,1fr)")
 
 
 if __name__ == "__main__":
@@ -984,4 +996,5 @@ if __name__ == "__main__":
     test_layout_100vh_no_scrollbar()
     test_layout_img_border_padding_background()
     test_jpeg_progressive()
+    test_grid_minmax_min_function()
     print("=== ALL TESTS PASSED ===")

@@ -9978,15 +9978,30 @@ css_parse_inline_prop:
     lea r9, [r14 + rax]
     mov r10, r15
     sub r10, rax
-    ; Scan until ',' or ')'
+    ; Scan until a top-level ',' or ')' (min()/max()/calc() inside minmax() keep their own commas)
     xor rcx, rcx
+    xor edx, edx
 .mm_c:
     cmp rcx, r10
     jae .mm_parse
-    cmp byte [r9 + rcx], ','
+    movzx eax, byte [r9 + rcx]
+    cmp al, '('
+    jne .mm_np
+    inc edx
+    jmp .mm_nx
+.mm_np:
+    test edx, edx
+    jnz .mm_in
+    cmp al, ','
     je .mm_parse
-    cmp byte [r9 + rcx], ')'
+    cmp al, ')'
     je .mm_parse
+    jmp .mm_nx
+.mm_in:
+    cmp al, ')'
+    jne .mm_nx
+    dec edx
+.mm_nx:
     inc rcx
     jmp .mm_c
 .mm_parse:
