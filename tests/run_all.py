@@ -980,6 +980,27 @@ def test_abs_bottom_and_logical_inset():
     _same(_shot_html(page("top:5px;left:7px"), 300, 150),
           _shot_html(page("inset-block-start:5px;inset-inline-start:7px"), 300, 150), "inset-block-start/inset-inline-start")
     print("[PASS] layout: absolute bottom/right and logical insets")
+def test_grid_items_stretch_to_row_height():
+    # Grid items default to align-self:stretch: a short cell with a background grows to the row height;
+    # a cell with a definite height does not; align-items:start keeps the natural height.
+    def page(extra=""):
+        return ("<!DOCTYPE html><body style='margin:0;font:16px sans-serif'><div style='width:300px;display:grid;"
+                f"grid-template-columns:repeat(3,1fr);gap:0;{extra}'>"
+                "<div style='background:#c33'>a<br>b<br>c</div><div style='background:#3c3'>x</div>"
+                "<div style='background:#33c;height:20px'>y</div></div>")
+    def col_h(im, x, c):
+        n = 0
+        while n < 200 and im.getpixel((x, n)) == c:
+            n += 1
+        return n
+    im = _shot_html(page(), 400, 200)
+    tall = col_h(im, 50, (204, 51, 51))
+    assert tall > 40, "tall cell drawn"
+    assert col_h(im, 150, (51, 204, 51)) == tall, "short cell stretches to the row height"
+    assert col_h(im, 250, (51, 51, 204)) == 20, "cell with height stays 20px"
+    im = _shot_html(page("align-items:start"), 400, 200)
+    assert col_h(im, 150, (51, 204, 51)) < tall, "align-items:start does not stretch"
+    print("[PASS] grid: items stretch to the row height unless height is set or align-items:start")
 
 
 if __name__ == "__main__":
@@ -1027,4 +1048,5 @@ if __name__ == "__main__":
     test_grid_minmax_min_function()
     test_css_aspect_ratio_block()
     test_abs_bottom_and_logical_inset()
+    test_grid_items_stretch_to_row_height()
     print("=== ALL TESTS PASSED ===")

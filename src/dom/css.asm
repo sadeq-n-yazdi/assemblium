@@ -64,6 +64,7 @@ extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u6
 %define CEPM_SERIF          0x08000000
 %define CEPM_BASIS_ZERO     0x10000000
 %define CEPM_ROTATED        0x20000000
+%define CEPM_ALIGN_START    0x40000000
 
 ; Dynamic mmap-backed CSS Custom Properties (--var: val), 4096 entries * 256 bytes = 1 MB virtual
 %define CSS_MAX_VARS        8192
@@ -9336,9 +9337,17 @@ css_parse_inline_prop:
     test eax, eax
     jz .done
     mov byte [rbx + NODE_STYLE_FLEX_ALIGN], FLEX_ALIGN_STRETCH
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    and dword [r8 + CE_POS_MASK], ~CEPM_ALIGN_START
     jmp .done
 .ai_start:
     mov byte [rbx + NODE_STYLE_FLEX_ALIGN], FLEX_ALIGN_START
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    or dword [r8 + CE_POS_MASK], CEPM_ALIGN_START   ; explicit start (the grid default is stretch)
     jmp .done
 .ai_center:
     mov byte [rbx + NODE_STYLE_FLEX_ALIGN], FLEX_ALIGN_CENTER

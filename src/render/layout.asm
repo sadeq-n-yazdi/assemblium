@@ -88,6 +88,7 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 %define CEPM_SERIF          0x08000000
 %define CEPM_BASIS_ZERO     0x10000000
 %define CEPM_ROTATED        0x20000000
+%define CEPM_ALIGN_START    0x40000000
 
 section .bss
 align 8
@@ -4750,6 +4751,16 @@ lay_layout_grid:
 
     mov edi, [rbp - 80]
     call css_get_ext
+    ; grid align-items defaults to stretch: only an explicit start/flex-start keeps FLEX_ALIGN_START
+    cmp dword [rbp - 420], FLEX_ALIGN_START
+    jne .g_al_set
+    test rax, rax
+    jz .g_al_stretch
+    test dword [rax + CE_POS_MASK], CEPM_ALIGN_START
+    jnz .g_al_set
+.g_al_stretch:
+    mov dword [rbp - 420], FLEX_ALIGN_STRETCH
+.g_al_set:
     test rax, rax
     jz .g_ext_done
     mov ecx, [rax + CE_COL_GAP]
@@ -5462,6 +5473,25 @@ lay_layout_grid:
     xor edi, edi
     call lay_flush_line
 
+    ; remember whether the cell has a definite height (it is not stretched) in the [rbp-832] flags
+    mov edi, r13d
+    call css_get_ext
+    xor ecx, ecx
+    test rax, rax
+    jz .g_fx_set
+    cmp dword [rax + CE_HEIGHT], 0
+    jne .g_fx_one
+    test dword [rax + CE_POS_MASK], CEPM_HEIGHT_ZERO
+    jz .g_fx_set
+.g_fx_one:
+    mov ecx, 1
+.g_fx_set:
+    mov edx, [rbp - 424]
+    cmp edx, 16
+    jae .g_fx_done
+    lea r8, [rbp - 832]
+    mov [r8 + rdx * 4], ecx
+.g_fx_done:
     mov eax, [rbx + LCTX_CUR_Y]
     sub eax, [rbp - 64]
     mov ecx, [rbp - 424]
@@ -5485,7 +5515,8 @@ lay_layout_grid:
     add r15d, r14d
     cmp r15d, [rbp - 40]
     jl .g_store_col
-    ; Completed row -> apply align-items: center / end on this grid row!
+    ; Completed row -> apply align-items: stretch / center / end on this grid row!
+    call .g_stretch_row
     cmp dword [rbp - 420], FLEX_ALIGN_CENTER
     je .g_row_al
     cmp dword [rbp - 420], FLEX_ALIGN_END
@@ -5568,9 +5599,70 @@ lay_layout_grid:
     inc r12d
     jmp .gitem_loop
 
+.g_stretch_row:
+    ; align-items:stretch - grow the background/border boxes of cells shorter than the row to the row height
+    cmp dword [rbp - 420], FLEX_ALIGN_STRETCH
+    jne .gsr_ret
+    push r14
+    xor r14d, r14d
+.gsr_k:
+    cmp r14d, [rbp - 424]
+    jge .gsr_done
+    lea rax, [rbp - 832]
+    cmp dword [rax + r14 * 4], 0
+    jne .gsr_next
+    lea rax, [rbp - 752]
+    mov r9d, [rbp - 68]         ; row height
+    mov r10d, [rax + r14 * 4]   ; cell height
+    cmp r9d, r10d
+    jle .gsr_next
+    lea rax, [rbp - 496]
+    mov edi, [rax + r14 * 4]
+    lea rax, [rbp - 560]
+    mov r11d, [rax + r14 * 4]
+    mov rax, [rbx + LCTX_LAY]
+    mov rsi, [rax + LAY_ITEMS_PTR]
+    mov r8d, [rbp - 64]         ; row_y
+    xor ecx, ecx
+.gsr_loop:
+    cmp edi, r11d
+    jge .gsr_next
+    cmp ecx, 6
+    jge .gsr_next
+    movsxd rdx, edi
+    shl rdx, 6
+    mov eax, [rsi + rdx + LITEM_KIND]
+    cmp eax, LKIND_RECT
+    je .gsr_chk
+    cmp eax, LKIND_GRADIENT_LIN
+    je .gsr_chk
+    cmp eax, LKIND_BOX_SHADOW
+    je .gsr_chk
+    cmp eax, LKIND_RECT_OUTLINE
+    je .gsr_chk
+    jmp .gsr_next
+.gsr_chk:
+    cmp [rsi + rdx + LITEM_Y], r8d
+    jne .gsr_inc
+    cmp [rsi + rdx + LITEM_H], r10d     ; only the cell's own outer box, not a nested box
+    jne .gsr_inc
+    mov [rsi + rdx + LITEM_H], r9d
+.gsr_inc:
+    inc edi
+    inc ecx
+    jmp .gsr_loop
+.gsr_next:
+    inc r14d
+    jmp .gsr_k
+.gsr_done:
+    pop r14
+.gsr_ret:
+    ret
+
 .g_finish_last_row:
     cmp dword [rbp - 72], 0
     je .g_flr_y
+    call .g_stretch_row
     ; Apply align-items on partial final row!
     cmp dword [rbp - 420], FLEX_ALIGN_CENTER
     je .g_flr_al
