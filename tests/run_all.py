@@ -875,6 +875,15 @@ def test_layout_flex_column_justify_align():
     im = _shot_html(ab)
     assert im.getpixel((5, 5)) == (0, 170, 0), f"abs child moved: {im.getpixel((5, 5))}"
     print("[PASS] Layout: column flex justify-content (center/end), align-items by box width, abs child kept")
+def test_layout_100vh_no_scrollbar():
+    # A page that is exactly one viewport high (height:100vh) must not get a scrollbar.
+    html = "<!DOCTYPE html><html><head><style>body{margin:0}.a{height:100vh;background:#cde}</style></head><body><div class=a>x</div></body></html>"
+    im = _shot_html(html, 400, 300)
+    assert im.getpixel((396, 100)) == (204, 221, 238), f"scrollbar drawn: {im.getpixel((396, 100))}"
+    # a page taller than the viewport still scrolls
+    im2 = _shot_html(html.replace("100vh", "150vh"), 400, 300)
+    assert im2.getpixel((396, 100)) != (204, 221, 238), "tall page lost its scrollbar"
+    print("[PASS] Layout: height:100vh page has no scrollbar, taller page keeps it")
 
 
 if __name__ == "__main__":
@@ -916,4 +925,5 @@ if __name__ == "__main__":
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
     test_layout_flex_column_justify_align()
+    test_layout_100vh_no_scrollbar()
     print("=== ALL TESTS PASSED ===")

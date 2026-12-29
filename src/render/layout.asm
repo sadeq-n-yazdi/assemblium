@@ -13381,8 +13381,11 @@ layout_build:
     jge .fin_h
     mov eax, [rel g_flt_right_end_y]
 .fin_h:
-    add eax, 32                 ; bottom breathing room
     mov rdx, [rbx + LCTX_LAY]
+    cmp eax, [rdx + LAY_VIEWPORT_H]
+    jle .fin_set                ; content fits the viewport (e.g. height:100vh): no scrollbar, as in other browsers
+    add eax, 32                 ; bottom breathing room
+.fin_set:
     mov [rdx + LAY_CONTENT_H], eax
 
     add rsp, LCTX_SIZE + 8
