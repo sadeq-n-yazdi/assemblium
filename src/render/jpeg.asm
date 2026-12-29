@@ -1,4 +1,4 @@
-; src/render/jpeg.asm - Pure x86-64 Assembly Baseline JPEG (SOF0) Decoder
+; src/render/jpeg.asm - Pure x86-64 Assembly Baseline (SOF0) and Progressive (SOF2) JPEG Decoder
 ; Supports: JFIF/EXIF/SOF0, 8-bit & 16-bit DQT, canonical DC/AC DHT,
 ;           4:4:4 (1x1), 4:2:2 (2x1), 4:4:0 (1x2), 4:2:0 (2x2), and grayscale,
 ;           DRI restart markers (RST0..RST7), 0xFF00 byte unstuffing,
@@ -69,6 +69,21 @@ extern mem_alloc_pages, mem_free_pages
 %define HT_VALPTR               136     ; 17 dwords (68 bytes)
 %define HT_VALID                204     ; dword
 %define HT_HUFFVAL              208     ; 256 bytes
+
+; Progressive (SOF2) state, in the unused tail of the state page
+%define JS_PROG                 6144    ; dword (1 = progressive frame)
+%define JS_NS                   6148    ; dword (components in the current scan)
+%define JS_SS                   6152    ; dword (spectral selection start)
+%define JS_SE                   6156    ; dword (spectral selection end)
+%define JS_AH                   6160    ; dword (successive approximation high)
+%define JS_AL                   6164    ; dword (successive approximation low)
+%define JS_EOBRUN               6168    ; dword (AC end-of-band run)
+%define JS_NSCANS               6172    ; dword (scans decoded so far)
+%define JS_COEF                 6176    ; 4 qwords: int16[64] per block, zigzag order, all blocks of a component
+%define JS_COEFSZ               6208    ; 4 qwords: allocation sizes
+%define JS_CBW                  6240    ; 4 dwords: blocks per row, padded to whole MCUs
+%define JS_CRW                  6256    ; 4 dwords: real blocks per row (non-interleaved scans)
+%define JS_CRH                  6272    ; 4 dwords: real block rows
 
 section .rodata
 align 16
@@ -554,6 +569,555 @@ _jpeg_decode_blk:
     ret
 
 ; ============================================================================
+; _jpeg_get_raw(rbx=state, edi=nbits 0..16) -> eax (unsigned value, no sign extension)
+; Preserves rbx, rdi, r12..r15, rbp.
+; ============================================================================
+_jpeg_get_raw:
+    test edi, edi
+    jz .zero
+    cmp [rbx + JS_BIT_CNT], edi
+    jae .have
+    cmp dword [rbx + JS_HIT_MARKER], 0
+    jne .have
+    call _jpeg_refill_bits
+.have:
+    mov r8, [rbx + JS_BIT_BUF]
+    mov r9d, [rbx + JS_BIT_CNT]
+    mov ecx, 64
+    sub ecx, edi
+    mov rax, r8
+    shr rax, cl
+    mov ecx, edi
+    shl r8, cl
+    sub r9d, edi
+    jns .cnt_ok
+    xor r9d, r9d
+.cnt_ok:
+    mov [rbx + JS_BIT_BUF], r8
+    mov [rbx + JS_BIT_CNT], r9d
+    ret
+.zero:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; _jpeg_refine_coef(rbx=state, rsi=int16* coef, edx=p1): successive-approximation refinement of
+; one non-zero AC coefficient (one correction bit). Preserves rbx, r12..r15, rbp.
+; ============================================================================
+_jpeg_refine_coef:
+    push rsi
+    push rdx
+    mov edi, 1
+    call _jpeg_get_raw
+    pop rdx
+    pop rsi
+    test eax, eax
+    jz .r
+    movsx ecx, word [rsi]
+    test ecx, edx
+    jnz .r
+    test ecx, ecx
+    jns .p
+    neg edx
+.p:
+    add ecx, edx
+    mov [rsi], cx
+.r:
+    ret
+
+; ============================================================================
+; _jpeg_prog_block(rbx=state, edi=comp_idx, rsi=int16[64] block (zigzag order)) -> eax (0 ok, -1 err)
+; Decodes one block of the current progressive scan: DC first/refine, AC first/refine
+; (ITU-T T.81 section G.1.2). Coefficients stay quantised; _jpeg_prog_fetch dequantises.
+; ============================================================================
+_jpeg_prog_block:
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16                 ; [rsp]=p1, [rsp+4]=r, [rsp+8]=new value
+    mov r12, rsi
+    mov eax, edi
+    shl eax, 4
+    lea r13, [rbx + JS_COMP + rax]
+    mov r14d, [rbx + JS_AL]
+    mov ecx, r14d
+    mov eax, 1
+    shl eax, cl
+    mov [rsp], eax              ; p1 = 1 << Al
+    cmp dword [rbx + JS_SS], 0
+    jne .ac
+    cmp dword [rbx + JS_AH], 0
+    jne .dc_ref
+    movzx eax, byte [r13 + COMP_DC_TBL]
+    shl eax, 9
+    lea rdi, [rbx + JS_HUFF + rax]
+    call _jpeg_huff_decode
+    test eax, eax
+    js .fail
+    cmp eax, 15
+    ja .fail
+    mov edi, eax
+    call _jpeg_get_bits_extend
+    add eax, [r13 + COMP_DC_PRED]
+    mov [r13 + COMP_DC_PRED], eax
+    mov ecx, r14d
+    shl eax, cl
+    mov [r12], ax
+    jmp .ok
+.dc_ref:
+    mov edi, 1
+    call _jpeg_get_raw
+    test eax, eax
+    jz .ok
+    mov eax, [rsp]
+    or [r12], ax
+    jmp .ok
+.ac:
+    movzx eax, byte [r13 + COMP_AC_TBL]
+    add eax, 4
+    shl eax, 9
+    lea r15, [rbx + JS_HUFF + rax]
+    mov ebp, [rbx + JS_SS]
+    cmp dword [rbx + JS_AH], 0
+    jne .ac_ref
+    mov eax, [rbx + JS_EOBRUN]
+    test eax, eax
+    jz .acf_lp
+    dec eax
+    mov [rbx + JS_EOBRUN], eax
+    jmp .ok
+.acf_lp:
+    cmp ebp, [rbx + JS_SE]
+    jg .ok
+    mov rdi, r15
+    call _jpeg_huff_decode
+    test eax, eax
+    js .fail
+    mov ecx, eax
+    and ecx, 0x0F               ; s
+    shr eax, 4                  ; r
+    test ecx, ecx
+    jnz .acf_val
+    cmp eax, 15
+    jne .acf_eob
+    add ebp, 16                 ; ZRL
+    jmp .acf_lp
+.acf_eob:
+    mov edi, eax
+    push rdi
+    call _jpeg_get_raw
+    pop rdi
+    mov ecx, edi
+    mov edx, 1
+    shl edx, cl
+    lea eax, [rax + rdx - 1]    ; EOBRUN = (1 << r) + bits - 1; this block is the first of the run
+    mov [rbx + JS_EOBRUN], eax
+    jmp .ok
+.acf_val:
+    add ebp, eax
+    cmp ebp, [rbx + JS_SE]
+    jg .ok
+    mov edi, ecx
+    call _jpeg_get_bits_extend
+    mov ecx, r14d
+    shl eax, cl
+    mov [r12 + rbp * 2], ax
+    inc ebp
+    jmp .acf_lp
+
+.ac_ref:
+    cmp dword [rbx + JS_EOBRUN], 0
+    jne .acr_tail
+.acr_lp:
+    cmp ebp, [rbx + JS_SE]
+    jg .ok
+    mov rdi, r15
+    call _jpeg_huff_decode
+    test eax, eax
+    js .fail
+    mov ecx, eax
+    and ecx, 0x0F               ; s
+    shr eax, 4                  ; r
+    mov [rsp + 4], eax
+    test ecx, ecx
+    jz .acr_s0
+    mov edi, 1
+    call _jpeg_get_raw
+    mov edx, [rsp]
+    test eax, eax
+    jnz .acr_sv
+    neg edx                     ; bit 0 -> new coefficient is -p1
+.acr_sv:
+    mov [rsp + 8], edx
+    jmp .acr_adv
+.acr_s0:
+    cmp eax, 15
+    je .acr_zrl
+    mov edi, eax                ; end of band: EOBRUN = (1 << r) + bits
+    push rdi
+    call _jpeg_get_raw
+    pop rdi
+    mov ecx, edi
+    mov edx, 1
+    shl edx, cl
+    add eax, edx
+    mov [rbx + JS_EOBRUN], eax
+    jmp .acr_tail
+.acr_zrl:
+    mov dword [rsp + 8], 0
+.acr_adv:
+    cmp ebp, [rbx + JS_SE]
+    jg .acr_after
+    movsx edx, word [r12 + rbp * 2]
+    test edx, edx
+    jnz .acr_nz
+    dec dword [rsp + 4]         ; a zero coefficient: stop after r of them
+    js .acr_after
+    inc ebp
+    jmp .acr_adv
+.acr_nz:
+    lea rsi, [r12 + rbp * 2]
+    mov edx, [rsp]
+    call _jpeg_refine_coef
+    inc ebp
+    jmp .acr_adv
+.acr_after:
+    mov edx, [rsp + 8]
+    test edx, edx
+    jz .acr_next
+    cmp ebp, [rbx + JS_SE]
+    jg .acr_next
+    mov [r12 + rbp * 2], dx
+.acr_next:
+    inc ebp
+    jmp .acr_lp
+.acr_tail:                      ; rest of the band: only refine the non-zero coefficients
+    cmp ebp, [rbx + JS_SE]
+    jg .acr_tail_done
+    movsx edx, word [r12 + rbp * 2]
+    test edx, edx
+    jz .acr_tn
+    lea rsi, [r12 + rbp * 2]
+    mov edx, [rsp]
+    call _jpeg_refine_coef
+.acr_tn:
+    inc ebp
+    jmp .acr_tail
+.acr_tail_done:
+    dec dword [rbx + JS_EOBRUN]
+.ok:
+    xor eax, eax
+    jmp .ret
+.fail:
+    mov eax, -1
+.ret:
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+; ============================================================================
+; _jpeg_prog_restart(rbx=state): reset predictors / EOB run / bit buffer and consume the next RSTn.
+; ============================================================================
+_jpeg_prog_restart:
+    mov dword [rbx + JS_COMP + COMP_DC_PRED], 0
+    mov dword [rbx + JS_COMP + 16 + COMP_DC_PRED], 0
+    mov dword [rbx + JS_COMP + 32 + COMP_DC_PRED], 0
+    mov dword [rbx + JS_EOBRUN], 0
+    mov qword [rbx + JS_BIT_BUF], 0
+    mov dword [rbx + JS_BIT_CNT], 0
+    mov dword [rbx + JS_HIT_MARKER], 0
+    mov r8, [rbx + JS_SRC_PTR]
+    mov r9, [rbx + JS_SRC_LEN]
+    mov r10, [rbx + JS_SRC_POS]
+.scan:
+    cmp r10, r9
+    jae .done
+    movzx eax, byte [r8 + r10]
+    inc r10
+    cmp eax, 0xFF
+    jne .scan
+.ff:
+    cmp r10, r9
+    jae .done
+    movzx eax, byte [r8 + r10]
+    inc r10
+    cmp eax, 0xFF
+    je .ff
+    cmp eax, 0xD0
+    jb .chk
+    cmp eax, 0xD7
+    jbe .done
+.chk:
+    cmp eax, 0xD9
+    jne .scan
+    sub r10, 2                  ; leave EOI for the marker loop
+.done:
+    mov [rbx + JS_SRC_POS], r10
+    ret
+
+; ============================================================================
+; _jpeg_prog_scan(rbx=state) -> eax (0 ok, -1 error): decode one progressive scan into JS_COEF.
+; A scan of one component walks that component's own block grid; a DC scan of several
+; components walks MCUs. Preserves rbx, r12..r15, rbp.
+; ============================================================================
+_jpeg_prog_scan:
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56                 ; [0]mcu_x [4]mcu_y [8]cols [12]rows [16]rst [24]s [28]bv [32]bh [36]hs [40]vs [44]c
+    mov dword [rbx + JS_EOBRUN], 0
+    mov dword [rbx + JS_COMP + COMP_DC_PRED], 0
+    mov dword [rbx + JS_COMP + 16 + COMP_DC_PRED], 0
+    mov dword [rbx + JS_COMP + 32 + COMP_DC_PRED], 0
+    cmp dword [rbx + JS_NS], 1
+    jne .inter
+    mov eax, [rbx + JS_SCAN_ORDER]
+    mov ecx, [rbx + JS_CRW + rax * 4]
+    mov [rsp + 8], ecx
+    mov ecx, [rbx + JS_CRH + rax * 4]
+    mov [rsp + 12], ecx
+    jmp .geo
+.inter:
+    mov eax, [rbx + JS_MCU_COLS]
+    mov [rsp + 8], eax
+    mov eax, [rbx + JS_MCU_ROWS]
+    mov [rsp + 12], eax
+.geo:
+    mov dword [rsp + 16], 0
+    mov dword [rsp + 4], 0
+.y_lp:
+    mov eax, [rsp + 4]
+    cmp eax, [rsp + 12]
+    jge .ok
+    mov dword [rsp], 0
+.x_lp:
+    mov eax, [rsp]
+    cmp eax, [rsp + 8]
+    jge .next_y
+    mov dword [rsp + 24], 0
+.s_lp:
+    mov eax, [rsp + 24]
+    cmp eax, [rbx + JS_NS]
+    jge .mcu_done
+    mov r12d, [rbx + JS_SCAN_ORDER + rax * 4]
+    mov [rsp + 44], r12d
+    mov eax, 1
+    mov ecx, 1
+    cmp dword [rbx + JS_NS], 1
+    je .hv
+    mov r13d, r12d
+    shl r13d, 4
+    movzx eax, byte [rbx + JS_COMP + r13 + COMP_H_SAMP]
+    movzx ecx, byte [rbx + JS_COMP + r13 + COMP_V_SAMP]
+.hv:
+    mov [rsp + 36], eax
+    mov [rsp + 40], ecx
+    mov dword [rsp + 28], 0
+.bv_lp:
+    mov eax, [rsp + 28]
+    cmp eax, [rsp + 40]
+    jge .next_s
+    mov dword [rsp + 32], 0
+.bh_lp:
+    mov eax, [rsp + 32]
+    cmp eax, [rsp + 36]
+    jge .next_bv
+    mov eax, [rsp + 4]          ; block row = mcu_y * vs + bv
+    imul eax, [rsp + 40]
+    add eax, [rsp + 28]
+    mov ecx, [rsp + 44]
+    imul eax, [rbx + JS_CBW + rcx * 4]
+    mov edx, [rsp]              ; block col = mcu_x * hs + bh
+    imul edx, [rsp + 36]
+    add edx, [rsp + 32]
+    add eax, edx
+    shl rax, 7                  ; 64 * int16 per block
+    mov rsi, [rbx + JS_COEF + rcx * 8]
+    add rsi, rax
+    mov edi, ecx
+    call _jpeg_prog_block
+    test eax, eax
+    js .fail
+    inc dword [rsp + 32]
+    jmp .bh_lp
+.next_bv:
+    inc dword [rsp + 28]
+    jmp .bv_lp
+.next_s:
+    inc dword [rsp + 24]
+    jmp .s_lp
+.mcu_done:
+    mov eax, [rbx + JS_DRI]
+    test eax, eax
+    jz .next_x
+    inc dword [rsp + 16]
+    cmp [rsp + 16], eax
+    jb .next_x
+    mov ecx, [rsp]              ; no restart after the last unit of the scan
+    inc ecx
+    cmp ecx, [rsp + 8]
+    jne .rst
+    mov ecx, [rsp + 4]
+    inc ecx
+    cmp ecx, [rsp + 12]
+    je .next_x
+.rst:
+    mov dword [rsp + 16], 0
+    call _jpeg_prog_restart
+.next_x:
+    inc dword [rsp]
+    jmp .x_lp
+.next_y:
+    inc dword [rsp + 4]
+    jmp .y_lp
+.ok:
+    xor eax, eax
+    jmp .ret
+.fail:
+    mov eax, -1
+.ret:
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; ============================================================================
+; _jpeg_prog_fetch(rbx=state, edi=comp_idx, esi=block_x, edx=block_y): dequantise one block of
+; JS_COEF into JS_BLOCK (natural order), as _jpeg_decode_blk does for baseline.
+; ============================================================================
+_jpeg_prog_fetch:
+    mov ecx, edi
+    mov eax, edx
+    imul eax, [rbx + JS_CBW + rcx * 4]
+    add eax, esi
+    shl rax, 7
+    mov r8, [rbx + JS_COEF + rcx * 8]
+    add r8, rax
+    shl ecx, 4
+    movzx eax, byte [rbx + JS_COMP + rcx + COMP_QT_ID]
+    shl eax, 7
+    lea r9, [rbx + JS_DQT + rax]
+    lea r10, [rel jpeg_zigzag]
+    xor ecx, ecx
+.lp:
+    movsx eax, word [r8 + rcx * 2]
+    movzx edx, word [r9 + rcx * 2]
+    imul eax, edx
+    movzx edx, byte [r10 + rcx]
+    mov [rbx + JS_BLOCK + rdx * 4], eax
+    inc ecx
+    cmp ecx, 64
+    jb .lp
+    ret
+
+; ============================================================================
+; _jpeg_prog_init(rbx=state) -> eax (0 ok, -1 err): MCU grid and coefficient buffers (first scan).
+; ============================================================================
+_jpeg_prog_init:
+    push r12
+    push r13
+    push r14
+    cmp qword [rbx + JS_COEF], 0
+    jne .ok
+    mov eax, [rbx + JS_WIDTH]
+    mov ecx, [rbx + JS_MCU_W]
+    lea eax, [eax + ecx - 1]
+    xor edx, edx
+    div ecx
+    mov [rbx + JS_MCU_COLS], eax
+    mov eax, [rbx + JS_HEIGHT]
+    mov ecx, [rbx + JS_MCU_H]
+    lea eax, [eax + ecx - 1]
+    xor edx, edx
+    div ecx
+    mov [rbx + JS_MCU_ROWS], eax
+    xor r12d, r12d              ; component
+.comp:
+    cmp r12d, [rbx + JS_NCOMP]
+    jae .ok
+    mov r13d, r12d
+    shl r13d, 4
+    movzx r14d, byte [rbx + JS_COMP + r13 + COMP_H_SAMP]
+    mov eax, [rbx + JS_MCU_COLS]
+    imul eax, r14d
+    mov [rbx + JS_CBW + r12 * 4], eax
+    ; real blocks per row = ceil(ceil(width * h / max_h) / 8)
+    mov eax, [rbx + JS_WIDTH]
+    imul eax, r14d
+    mov ecx, [rbx + JS_MAX_H]
+    lea eax, [eax + ecx - 1]
+    xor edx, edx
+    div ecx
+    add eax, 7
+    shr eax, 3
+    mov [rbx + JS_CRW + r12 * 4], eax
+    movzx r14d, byte [rbx + JS_COMP + r13 + COMP_V_SAMP]
+    mov eax, [rbx + JS_HEIGHT]
+    imul eax, r14d
+    mov ecx, [rbx + JS_MAX_V]
+    lea eax, [eax + ecx - 1]
+    xor edx, edx
+    div ecx
+    add eax, 7
+    shr eax, 3
+    mov [rbx + JS_CRH + r12 * 4], eax
+    mov eax, [rbx + JS_MCU_ROWS]
+    imul eax, r14d
+    imul eax, [rbx + JS_CBW + r12 * 4]
+    shl rax, 7
+    add rax, 4095
+    and rax, ~4095
+    cmp rax, 0x10000000         ; 256 MB per component: refuse absurd frames
+    ja .fail
+    mov [rbx + JS_COEFSZ + r12 * 8], rax
+    mov rdi, rax
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rbx + JS_COEF + r12 * 8], rax
+    inc r12d
+    jmp .comp
+.ok:
+    xor eax, eax
+    jmp .ret
+.fail:
+    mov eax, -1
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; _jpeg_prog_free(rbx=state): release the coefficient buffers
+_jpeg_prog_free:
+    push r12
+    xor r12d, r12d
+.lp:
+    cmp r12d, 4
+    jae .done
+    mov rdi, [rbx + JS_COEF + r12 * 8]
+    test rdi, rdi
+    jz .nx
+    mov rsi, [rbx + JS_COEFSZ + r12 * 8]
+    call mem_free_pages
+    mov qword [rbx + JS_COEF + r12 * 8], 0
+.nx:
+    inc r12d
+    jmp .lp
+.done:
+    pop r12
+    ret
+
+; ============================================================================
 ; jpeg_decode(rdi=jpeg_data, rsi=jpeg_len, rdx=out_pixels_ptr_ptr,
 ;             rcx=out_w_ptr, r8=out_h_ptr, r9=out_alloc_size_ptr) -> rax (0 ok, -1 err)
 ; ============================================================================
@@ -628,7 +1192,7 @@ jpeg_decode:
 
 .marker_loop:
     cmp r14, r13
-    jae .fail
+    jae .end_of_data            ; truncated file: progressive frames still show the scans read so far
     movzx eax, byte [r12 + r14]
     inc r14
     cmp eax, 0xFF
@@ -644,8 +1208,8 @@ jpeg_decode:
     jz .marker_loop             ; 0xFF 0x00 ignore
 
     ; Standalone markers (no 2-byte length)
-    cmp eax, 0xD9               ; EOI before SOS -> error
-    je .fail
+    cmp eax, 0xD9               ; EOI before SOS -> error; after progressive scans -> output
+    je .end_of_data
     cmp eax, 0xD8               ; SOI
     je .marker_loop
     cmp eax, 0x01               ; TEM
@@ -659,8 +1223,8 @@ jpeg_decode:
     ; Reject non-baseline SOF markers cleanly (progressive 0xC2, etc.)
     cmp eax, 0xC1
     je .fail
-    cmp eax, 0xC2
-    je .fail
+    cmp eax, 0xC2               ; SOF2: progressive Huffman, decoded below
+    je .read_len
     cmp eax, 0xC3
     je .fail
     cmp eax, 0xC5
@@ -696,6 +1260,8 @@ jpeg_decode:
     je .parse_dht
     cmp eax, 0xC0               ; SOF0 (Baseline DCT)
     je .parse_sof0
+    cmp eax, 0xC2               ; SOF2 (Progressive DCT): same header, scans decoded into a coefficient buffer
+    je .parse_sof2
     cmp eax, 0xDD               ; DRI
     je .parse_dri
     cmp eax, 0xDA               ; SOS
@@ -833,6 +1399,8 @@ jpeg_decode:
     sub r9, rsi
     jmp .dht_lp
 
+.parse_sof2:
+    mov dword [rbx + JS_PROG], 1
 ; --- SOF0 (0xC0): Baseline DCT Frame Header ---
 .parse_sof0:
     cmp rdx, 6
@@ -955,10 +1523,151 @@ jpeg_decode:
     mov [rbx + JS_DRI], eax
     jmp .marker_loop
 
+; --- Progressive SOS: decode this scan into the coefficient buffers, then look for the next marker ---
+.prog_sos:
+    cmp rdx, 1
+    jb .fail
+    movzx eax, byte [r15]       ; ns
+    test eax, eax
+    jz .fail
+    cmp eax, [rbx + JS_NCOMP]
+    ja .fail
+    mov [rbx + JS_NS], eax
+    lea ecx, [eax * 2 + 4]
+    cmp rdx, rcx
+    jb .fail
+    movzx ecx, byte [r15 + 1 + rax * 2]
+    mov [rbx + JS_SS], ecx
+    movzx ecx, byte [r15 + 2 + rax * 2]
+    mov [rbx + JS_SE], ecx
+    movzx ecx, byte [r15 + 3 + rax * 2]
+    mov edx, ecx
+    shr ecx, 4
+    and edx, 0x0F
+    mov [rbx + JS_AH], ecx
+    mov [rbx + JS_AL], edx
+    mov ecx, [rbx + JS_SS]
+    cmp ecx, [rbx + JS_SE]
+    ja .fail
+    cmp dword [rbx + JS_SE], 63
+    ja .fail
+    cmp dword [rbx + JS_AL], 13
+    ja .fail
+    test ecx, ecx
+    jnz .psos_ac_chk
+    cmp dword [rbx + JS_SE], 0  ; a DC scan covers only coefficient 0
+    jne .fail
+    jmp .psos_comps
+.psos_ac_chk:
+    cmp dword [rbx + JS_NS], 1  ; AC scans have one component
+    jne .fail
+.psos_comps:
+    xor ecx, ecx
+.psos_lp:
+    cmp ecx, [rbx + JS_NS]
+    jae .psos_go
+    movzx esi, byte [r15 + 1 + rcx * 2]
+    movzx edi, byte [r15 + 2 + rcx * 2]
+    mov edx, edi
+    shr edi, 4                  ; td
+    and edx, 0x0F               ; ta
+    cmp edi, 3
+    ja .fail
+    cmp edx, 3
+    ja .fail
+    xor r8d, r8d
+.psos_find:
+    cmp r8d, [rbx + JS_NCOMP]
+    jae .fail
+    mov eax, r8d
+    shl eax, 4
+    cmp sil, [rbx + JS_COMP + rax + COMP_ID]
+    je .psos_matched
+    inc r8d
+    jmp .psos_find
+.psos_matched:
+    lea r9, [rbx + JS_COMP + rax]
+    cmp dword [rbx + JS_SS], 0
+    jne .psos_ac_tbl
+    cmp dword [rbx + JS_AH], 0
+    jne .psos_set               ; DC refinement reads raw bits only
+    mov r10d, edi
+    shl r10d, 9
+    cmp dword [rbx + JS_HUFF + r10 + HT_VALID], 1
+    jne .fail
+    jmp .psos_set
+.psos_ac_tbl:
+    lea r10d, [edx + 4]
+    shl r10d, 9
+    cmp dword [rbx + JS_HUFF + r10 + HT_VALID], 1
+    jne .fail
+.psos_set:
+    mov [r9 + COMP_DC_TBL], dil
+    mov [r9 + COMP_AC_TBL], dl
+    mov [rbx + JS_SCAN_ORDER + rcx * 4], r8d
+    inc ecx
+    jmp .psos_lp
+.psos_go:
+    call _jpeg_prog_init
+    test eax, eax
+    js .fail
+    mov [rbx + JS_SRC_POS], r14
+    mov qword [rbx + JS_BIT_BUF], 0
+    mov dword [rbx + JS_BIT_CNT], 0
+    mov dword [rbx + JS_HIT_MARKER], 0
+    call _jpeg_prog_scan
+    inc dword [rbx + JS_NSCANS]
+    mov r14, [rbx + JS_SRC_POS]
+    test eax, eax
+    js .prog_output             ; damaged scan: show what was decoded so far
+    jmp .marker_loop
+
+.end_of_data:
+    cmp dword [rbx + JS_PROG], 0
+    je .fail
+    cmp dword [rbx + JS_NSCANS], 0
+    je .fail
+
+; --- Progressive: all scans are in the coefficient buffers; run IDCT + colour conversion per MCU ---
+.prog_output:
+    xor ecx, ecx
+.po_chk:
+    cmp ecx, [rbx + JS_NCOMP]
+    jae .po_alloc
+    mov eax, ecx
+    shl eax, 4
+    movzx edx, byte [rbx + JS_COMP + rax + COMP_QT_ID]
+    cmp byte [rbx + JS_DQT_VALID + rdx], 1
+    jne .fail
+    mov [rbx + JS_SCAN_ORDER + rcx * 4], ecx
+    inc ecx
+    jmp .po_chk
+.po_alloc:
+    mov eax, [rbx + JS_WIDTH]
+    mov ecx, [rbx + JS_HEIGHT]
+    imul rax, rcx
+    shl rax, 2
+    add rax, 4095
+    and rax, ~4095
+    mov [rbp - 104], rax
+    mov rdi, rax
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rbp - 96], rax
+    mov eax, [rbx + JS_MCU_ROWS]
+    imul eax, [rbx + JS_MCU_COLS]
+    mov [rbp - 120], eax
+    mov dword [rbp - 116], 0
+    mov dword [rbp - 124], 0
+    jmp .mcu_start
+
 ; --- SOS (0xDA): Start of Scan ---
 .parse_sos:
     cmp dword [rbx + JS_HAS_SOF], 1
     jne .fail
+    cmp dword [rbx + JS_PROG], 0
+    jne .prog_sos
     cmp rdx, 1
     jb .fail
     movzx eax, byte [r15]       ; ns
@@ -1061,6 +1770,7 @@ jpeg_decode:
     ; ========================================================================
     ; MCU Decode & YCbCr -> BGRA Conversion Loop
     ; ========================================================================
+.mcu_start:
     mov dword [rbp - 108], 0    ; mcu_y = 0
 .mcu_y_lp:
     mov eax, [rbp - 108]
@@ -1097,11 +1807,26 @@ jpeg_decode:
     cmp [rbp - 132], eax
     jge .next_bv
 
-    ; Decode 8x8 DCT block for component r12d
+    ; Decode 8x8 DCT block for component r12d (progressive: take it from the coefficient buffer)
+    cmp dword [rbx + JS_PROG], 0
+    jne .fetch_prog
     mov edi, r12d
     call _jpeg_decode_blk
     test eax, eax
     js .fail
+    jmp .blk_ready
+.fetch_prog:
+    mov esi, [rbp - 112]
+    movzx eax, byte [r13 + COMP_H_SAMP]
+    imul esi, eax
+    add esi, [rbp - 132]        ; block_x = mcu_x * h + bh
+    mov edx, [rbp - 108]
+    movzx eax, byte [r13 + COMP_V_SAMP]
+    imul edx, eax
+    add edx, [rbp - 128]        ; block_y = mcu_y * v + bv
+    mov edi, r12d
+    call _jpeg_prog_fetch
+.blk_ready:
 
     ; Compute destination pointer inside JS_MCU_PLANES[comp_idx]
     ; offset = (bv * 8) * stride + bh * 8
@@ -1300,6 +2025,8 @@ jpeg_decode:
     ; --- DRI Restart Interval Handling ---
 .after_emit:
     inc dword [rbp - 124]       ; mcu_done_cnt++
+    cmp dword [rbx + JS_PROG], 0
+    jne .next_mcu_x             ; progressive restarts were handled while reading the scans
     mov eax, [rbx + JS_DRI]
     test eax, eax
     jz .next_mcu_x
@@ -1382,6 +2109,7 @@ jpeg_decode:
     mov rax, [rbp - 104]
     mov [rdi], rax
 .free_ok:
+    call _jpeg_prog_free
     mov rdi, rbx
     mov esi, JS_SIZE
     call mem_free_pages
@@ -1394,6 +2122,7 @@ jpeg_decode:
 .fail:
     test rbx, rbx
     jz .f_out
+    call _jpeg_prog_free
     mov rdi, rbx
     mov esi, JS_SIZE
     call mem_free_pages

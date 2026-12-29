@@ -908,6 +908,38 @@ def test_layout_img_border_padding_background():
             assert rd == (bl[0] + 5, bl[1] + 5, bl[0] + 24, bl[1] + 24), f"image not inside border+padding: {rd} in {bl}"
             assert yl[0] == bl[0] + 3 and yl[2] == bl[2] - 3, f"padding colour missing: {yl}"
     print("[PASS] Layout: <img> margin, padding, border and background (content-box and border-box)")
+def test_jpeg_progressive():
+    # Progressive JPEG (SOF2: DC/AC first + refinement scans, subsampling, restarts) must decode to
+    # exactly the same pixels as the baseline JPEG of the same coefficients (same quality, same input).
+    img = Image.new("RGB", (75, 53))
+    px = img.load()
+    for y in range(53):
+        for x in range(75):
+            px[x, y] = ((x * 7) % 256, (y * 13 + x) % 256, ((x * y) // 5) % 256)
+    cases = [("444", dict(subsampling=0), img), ("420", dict(subsampling=2), img),
+             ("422", dict(subsampling=1), img), ("gray", {}, img.convert("L")),
+             ("rst", dict(subsampling=2, restart_marker_blocks=3), img)]
+    with tempfile.TemporaryDirectory() as td:
+        for name, kw, src in cases:
+            src.save(os.path.join(td, f"{name}_b.jpg"), quality=80, progressive=False, **kw)
+            src.save(os.path.join(td, f"{name}_p.jpg"), quality=80, progressive=True, **kw)
+            hp = os.path.join(td, f"{name}.html")
+            open(hp, "w").write(f"<!DOCTYPE html><body style='margin:0'><img src={name}_b.jpg><img src={name}_p.jpg>")
+            png = os.path.join(td, f"{name}.png")
+            run_cmd([BIN, "--headless", "--width", "400", "--height", "100", "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+            im = Image.open(png).convert("RGB")
+            a, b = im.crop((0, 0, 75, 53)), im.crop((79, 0, 154, 53))
+            assert a.getpixel((20, 20)) != (255, 255, 255), f"{name}: baseline image missing"
+            assert a.tobytes() == b.tobytes(), f"{name}: progressive differs from baseline"
+        # a truncated progressive file still draws (the scans that were read)
+        d = open(os.path.join(td, "420_p.jpg"), "rb").read()
+        open(os.path.join(td, "cut.jpg"), "wb").write(d[: len(d) * 2 // 3])
+        hp = os.path.join(td, "cut.html")
+        open(hp, "w").write("<!DOCTYPE html><body style='margin:0'><img src=cut.jpg>")
+        png = os.path.join(td, "cut.png")
+        run_cmd([BIN, "--headless", "--width", "200", "--height", "100", "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+        assert Image.open(png).convert("RGB").getpixel((20, 20)) != (255, 255, 255), "truncated progressive JPEG not drawn"
+    print("[PASS] JPEG: progressive (SOF2) equals baseline for 4:4:4, 4:2:0, 4:2:2, gray, restart intervals; truncated file draws")
 
 
 if __name__ == "__main__":
@@ -951,4 +983,5 @@ if __name__ == "__main__":
     test_layout_flex_column_justify_align()
     test_layout_100vh_no_scrollbar()
     test_layout_img_border_padding_background()
+    test_jpeg_progressive()
     print("=== ALL TESTS PASSED ===")
