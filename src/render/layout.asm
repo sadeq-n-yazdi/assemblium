@@ -94,6 +94,7 @@ align 8
 g_flt_left_w:       resd 1
 g_flex_ie:          resd 1      ; end of in-flow items / hits of the last flex container
 g_flex_he:          resd 1
+g_imgbox:           resd 8      ; see lay_img_box
 g_flt_left_end_y:   resd 1
 g_flt_right_w:      resd 1
 g_flt_right_end_y:  resd 1
@@ -6452,6 +6453,66 @@ lay_png_decode_adam7:
     ret
 
 ; ============================================================================
+; Internal helper: lay_img_box(r13=img node, r10=CssExt* or 0) -> fills g_imgbox (dwords):
+;   0 ox = margin-left + padding-left + border-left     1 oy = same for the top
+;   2 wx = margins + padding + borders, width            3 hx = same, height
+;   4 pbw = padding + border width                       5 pbh = padding + border height
+;   6 ml = margin-left                                   7 mt = margin-top
+; An <img> box has margin, padding and border like any other box. Negative margins count as 0.
+; Clobbers eax ecx edx esi edi r10 r11.
+; ============================================================================
+%macro IMG_POS 2
+    mov ecx, %2
+    test ecx, ecx
+    cmovs ecx, r11d
+    add %1, ecx
+%endmacro
+lay_img_box:
+    xor eax, eax                ; left  = pl + bl
+    xor edx, edx                ; top   = pt + bt
+    xor esi, esi                ; right = pr + br
+    xor edi, edi                ; bottom
+    xor r11d, r11d              ; zero for the clamp
+    IMG_POS eax, [r13 + NODE_STYLE_P_LEFT]
+    IMG_POS edx, [r13 + NODE_STYLE_P_TOP]
+    IMG_POS esi, [r13 + NODE_STYLE_P_RIGHT]
+    IMG_POS edi, [r13 + NODE_STYLE_P_BOT]
+    test r10, r10
+    jz .no_bdr
+    IMG_POS eax, [r10 + CE_BL_W]
+    IMG_POS edx, [r10 + CE_BT_W]
+    IMG_POS esi, [r10 + CE_BR_W]
+    IMG_POS edi, [r10 + CE_BB_W]
+.no_bdr:
+    lea r10d, [eax + esi]
+    mov [rel g_imgbox + 16], r10d
+    lea r10d, [edx + edi]
+    mov [rel g_imgbox + 20], r10d
+    xor r11d, r11d
+    IMG_POS eax, [r13 + NODE_STYLE_M_LEFT]
+    mov ecx, eax
+    IMG_POS esi, [r13 + NODE_STYLE_M_RIGHT]
+    IMG_POS edx, [r13 + NODE_STYLE_M_TOP]
+    mov r10d, edx
+    IMG_POS edi, [r13 + NODE_STYLE_M_BOT]
+    add esi, eax
+    add edi, edx
+    ; ml = ox - (pl + bl) is not kept apart, so rebuild it from the margin field
+    mov [rel g_imgbox + 0], eax
+    mov [rel g_imgbox + 4], edx
+    mov [rel g_imgbox + 8], esi
+    mov [rel g_imgbox + 12], edi
+    mov ecx, [r13 + NODE_STYLE_M_LEFT]
+    test ecx, ecx
+    cmovs ecx, r11d
+    mov [rel g_imgbox + 24], ecx
+    mov ecx, [r13 + NODE_STYLE_M_TOP]
+    test ecx, ecx
+    cmovs ecx, r11d
+    mov [rel g_imgbox + 28], ecx
+    ret
+
+; ============================================================================
 ; Internal helper: lay_resolve_width(rdi=ext_ptr, esi=avail_w) -> eax = px (0 if auto)
 ; Resolves CSS width (px or negative pct*100), clamped by min-width & max-width.
 ; ============================================================================
@@ -9627,12 +9688,31 @@ lay_walk_node:
     mov r9d, eax
 
 .img_chk_clamp:
+    mov r10, [rsp + 144]
+    call lay_img_box            ; margin / padding / border sizes -> g_imgbox
     ; Honor CSS explicit CE_WIDTH / CE_HEIGHT (preserving aspect ratio when one axis is auto!)
     mov r10, [rsp + 144]
     test r10, r10
     jz .img_chk_vp
     mov ecx, [r10 + CE_WIDTH]
     mov esi, [r10 + CE_HEIGHT]
+    ; box-sizing: border-box -> explicit width / height include padding + border
+    test dword [r13 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jz .img_bs_done
+    test ecx, ecx
+    jle .img_bs_h
+    sub ecx, [rel g_imgbox + 16]
+    cmp ecx, 1
+    jge .img_bs_h
+    mov ecx, 1
+.img_bs_h:
+    test esi, esi
+    jle .img_bs_done
+    sub esi, [rel g_imgbox + 20]
+    cmp esi, 1
+    jge .img_bs_done
+    mov esi, 1
+.img_bs_done:
     cmp ecx, 0
     jg .img_css_w
     jl .img_css_wpct
@@ -9652,6 +9732,13 @@ lay_walk_node:
     jge .img_wp_ok
     mov eax, 1
 .img_wp_ok:
+    test dword [r13 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jz .img_wp_set
+    sub eax, [rel g_imgbox + 16]
+    cmp eax, 1
+    jge .img_wp_set
+    mov eax, 1
+.img_wp_set:
     mov ecx, eax
     jmp .img_css_w
 .img_css_honly:
@@ -9708,6 +9795,7 @@ lay_walk_node:
     cmp eax, [rbx + LCTX_LEFT_X]
     jle .img_emit
     add eax, r8d
+    add eax, [rel g_imgbox + 8]
     cmp eax, [rbx + LCTX_RIGHT_X]
     jle .img_emit
     push r8
@@ -9718,6 +9806,94 @@ lay_walk_node:
     pop r8
 
 .img_emit:
+    ; Box background (under a transparent image) and uniform border, painted before the image
+    test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .img_bdr
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    test rax, rax
+    jz .img_bdr
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    call .img_box_geom
+    mov ecx, [r13 + NODE_STYLE_BG]
+    mov [rax + LITEM_BG], ecx
+    mov [rax + LITEM_NODE_IDX], r12d
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jz .img_bdr
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
+.img_bdr:
+    mov r10, [rsp + 144]
+    test r10, r10
+    jz .img_do_emit
+    mov ecx, [r10 + CE_BT_W]
+    test ecx, ecx
+    jle .img_do_emit
+    cmp ecx, [r10 + CE_BR_W]
+    jne .img_do_emit            ; shortcut: only a uniform border is drawn, no per-side borders
+    cmp ecx, [r10 + CE_BB_W]
+    jne .img_do_emit
+    cmp ecx, [r10 + CE_BL_W]
+    jne .img_do_emit
+    mov edi, [r10 + CE_BT_COL]
+    test edi, 0xFF000000
+    jz .img_do_emit
+    cmp edi, [r10 + CE_BR_COL]
+    jne .img_do_emit
+    cmp edi, [r10 + CE_BB_COL]
+    jne .img_do_emit
+    cmp edi, [r10 + CE_BL_COL]
+    jne .img_do_emit
+    push r8
+    push r9
+    push rcx
+    push rdi
+    call lay_alloc_item
+    pop rdi
+    pop rcx
+    pop r9
+    pop r8
+    test rax, rax
+    jz .img_do_emit
+    mov dword [rax + LITEM_KIND], LKIND_RECT_OUTLINE
+    call .img_box_geom
+    mov [rax + LITEM_FG], edi
+    mov [rax + LITEM_NODE_IDX], r12d
+    cmp ecx, 15
+    jle .img_bw_ok
+    mov ecx, 15
+.img_bw_ok:
+    shl ecx, 16
+    movzx esi, byte [r13 + NODE_STYLE_RADIUS]
+    test esi, esi
+    jz .img_bw_set
+    shl esi, 8
+    or ecx, esi
+    or ecx, LFLAG_ROUNDED
+.img_bw_set:
+    mov [rax + LITEM_FLAGS], ecx
+    jmp .img_do_emit
+.img_box_geom:
+    ; rax = item: X/Y/W/H of the padding+border box (margin excluded)
+    mov edx, [rbx + LCTX_CUR_X]
+    add edx, [rel g_imgbox + 24]
+    mov [rax + LITEM_X], edx
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, [rel g_imgbox + 28]
+    mov [rax + LITEM_Y], edx
+    lea edx, [r8d]
+    add edx, [rel g_imgbox + 16]
+    mov [rax + LITEM_W], edx
+    lea edx, [r9d]
+    add edx, [rel g_imgbox + 20]
+    mov [rax + LITEM_H], edx
+    ret
+.img_do_emit:
     push r8
     push r9
     call lay_alloc_item
@@ -9727,7 +9903,9 @@ lay_walk_node:
     jz .restore_ctx
     mov dword [rax + LITEM_KIND], LKIND_IMAGE
     mov esi, [rbx + LCTX_CUR_X]
+    add esi, [rel g_imgbox + 0]
     mov edx, [rbx + LCTX_CUR_Y]
+    add edx, [rel g_imgbox + 4]
     ; CSS2.1 inline baseline alignment: when font-size is large (e.g. font: 20em in Acid2),
     ; place inline image on the line baseline (cur_y + ascent - img_h)!
     mov ecx, [rbx + LCTX_FONT_PX]
@@ -9785,6 +9963,7 @@ lay_walk_node:
 .img_adv:
     mov eax, [rbx + LCTX_CUR_X]
     add eax, r8d
+    add eax, [rel g_imgbox + 8]
     cmp eax, [rbx + LCTX_LINE_MAX_X]
     jle .img_cx
     mov [rbx + LCTX_LINE_MAX_X], eax
@@ -9792,6 +9971,7 @@ lay_walk_node:
     add eax, 4
     mov [rbx + LCTX_CUR_X], eax
     lea eax, [r9d + 4]
+    add eax, [rel g_imgbox + 12]
     cmp eax, [rbx + LCTX_LINE_H]
     jle .restore_ctx
     mov [rbx + LCTX_LINE_H], eax

@@ -884,6 +884,30 @@ def test_layout_100vh_no_scrollbar():
     im2 = _shot_html(html.replace("100vh", "150vh"), 400, 300)
     assert im2.getpixel((396, 100)) != (204, 221, 238), "tall page lost its scrollbar"
     print("[PASS] Layout: height:100vh page has no scrollbar, taller page keeps it")
+def test_layout_img_border_padding_background():
+    # An <img> has its own padding, border and background (also with box-sizing:border-box).
+    def bbox(im, col):
+        xs = [(x, y) for y in range(im.height) for x in range(im.width) if im.getpixel((x, y)) == col]
+        assert xs, f"colour {col} missing"
+        return (min(p[0] for p in xs), min(p[1] for p in xs), max(p[0] for p in xs), max(p[1] for p in xs))
+    with tempfile.TemporaryDirectory() as td:
+        Image.new("RGB", (20, 20), (255, 0, 0)).save(os.path.join(td, "r.png"))
+        for extra in ("", "box-sizing:border-box;width:30px;"):
+            html = ("<!DOCTYPE html><html><head><style>body{margin:0;background:#fff}"
+                    "img{display:block;margin:5px 0 0 7px;padding:2px;border:3px solid #00f;background:#ff0;%s}"
+                    "</style></head><body><img src=r.png></body></html>") % extra
+            hp = os.path.join(td, "p.html")
+            open(hp, "w").write(html)
+            png = os.path.join(td, "o.png")
+            run_cmd([BIN, "--headless", "--width", "200", "--height", "100", "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+            im = Image.open(png).convert("RGB")
+            bl, rd, yl = bbox(im, (0, 0, 255)), bbox(im, (255, 0, 0)), bbox(im, (255, 255, 0))
+            w, h = bl[2] - bl[0] + 1, bl[3] - bl[1] + 1
+            assert (w, h) == (30, 30), f"border box {w}x{h}, expected 30x30 ({extra!r})"
+            assert bl[0] == 7, f"margin-left not applied: {bl}"
+            assert rd == (bl[0] + 5, bl[1] + 5, bl[0] + 24, bl[1] + 24), f"image not inside border+padding: {rd} in {bl}"
+            assert yl[0] == bl[0] + 3 and yl[2] == bl[2] - 3, f"padding colour missing: {yl}"
+    print("[PASS] Layout: <img> margin, padding, border and background (content-box and border-box)")
 
 
 if __name__ == "__main__":
@@ -926,4 +950,5 @@ if __name__ == "__main__":
     test_v10_youtube_webcomponents()
     test_layout_flex_column_justify_align()
     test_layout_100vh_no_scrollbar()
+    test_layout_img_border_padding_background()
     print("=== ALL TESTS PASSED ===")
