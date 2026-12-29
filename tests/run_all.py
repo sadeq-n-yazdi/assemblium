@@ -952,6 +952,21 @@ def test_grid_minmax_min_function():
     assert a.getpixel((298, 5)) == (255, 255, 255), "reference grid has a gap"
     _same(a, _shot_html(page("minmax(min(100%,17rem),1fr)"), 900, 100), "min() inside minmax()")
     print("[PASS] grid: minmax(min(100%,17rem),1fr) equals minmax(17rem,1fr)")
+def test_css_aspect_ratio_block():
+    # aspect-ratio on a block with height:auto: 320x180 (16/9), 200x200 (1), 220x120 (content-box + padding 10)
+    im = _shot_html("<!DOCTYPE html><body style='margin:0'>"
+                    "<div style='width:320px;aspect-ratio:16/9;background:#c33'></div>"
+                    "<div style='width:200px;aspect-ratio:1;background:#3c3;margin-top:5px'></div>"
+                    "<div style='width:200px;aspect-ratio:2 / 1;padding:10px;background:#33c;margin-top:5px'></div>", 400, 600)
+    def col_h(x, y0, c):
+        y = y0
+        while y < 600 and im.getpixel((x, y)) == c:
+            y += 1
+        return y - y0
+    assert col_h(10, 0, (204, 51, 51)) == 180, "16/9 box height"
+    assert col_h(10, 185, (51, 204, 51)) == 200, "1/1 box height"
+    assert col_h(10, 390, (51, 51, 204)) == 120, "2/1 content-box + padding"
+    print("[PASS] css: aspect-ratio on block boxes")
 
 
 if __name__ == "__main__":
@@ -997,4 +1012,5 @@ if __name__ == "__main__":
     test_layout_img_border_padding_background()
     test_jpeg_progressive()
     test_grid_minmax_min_function()
+    test_css_aspect_ratio_block()
     print("=== ALL TESTS PASSED ===")

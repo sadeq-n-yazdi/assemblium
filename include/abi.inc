@@ -360,6 +360,7 @@
 %define CE_AFT_OFF_Y            348     ; dword (signed px vertical offset for ::after)
 %define CE_CLIP_INSET_Y         352     ; dword (clip-path: inset(Ypx ...) top/bottom clip inset)
 %define CE_BG_SIZE_W            356     ; dword (>0 = explicit px, <0 = -(inset_px from 100%))
+%define CE_ASPECT               360     ; dword (aspect-ratio as height/width * 4096, 0 = auto)
 %define CE_SIZE                 368
 
 ; Pseudo-element box flags (CE_BEF_FLAGS / CE_AFT_FLAGS)

@@ -324,6 +324,7 @@ cp_max_width:       db "max-width", 0
 cp_height:          db "height", 0
 cp_block_size:      db "block-size", 0
 cp_min_height:      db "min-height", 0
+cp_aspect_ratio:    db "aspect-ratio", 0
 cp_max_height:      db "max-height", 0
 cp_overflow:        db "overflow", 0
 cp_overflow_x:      db "overflow-x", 0
@@ -4526,6 +4527,105 @@ css_parse_dim_px:
     ret
 
 ; ============================================================================
+; _css_parse_aspect(rdi=val, rsi=len) -> eax = height/width * 4096 for "W", "W / H" or "auto W / H"; 0 = auto/invalid
+; Numbers keep 3 decimals (thousandths).
+; ============================================================================
+_css_parse_aspect:
+    push rbx
+    push r12
+    mov rbx, rdi
+    lea r12, [rdi + rsi]        ; end
+    cmp rsi, 4
+    jb .num
+    cmp dword [rbx], 'auto'
+    jne .num
+    add rbx, 4
+.num:
+    call .milli                 ; eax = W (thousandths), rbx advanced
+    mov ecx, eax
+    mov r8d, 1000               ; H defaults to 1
+.sl:
+    cmp rbx, r12
+    jae .calc
+    cmp byte [rbx], '/'
+    je .sl_found
+    inc rbx
+    jmp .sl
+.sl_found:
+    inc rbx
+    push rcx
+    call .milli
+    pop rcx
+    mov r8d, eax
+.calc:
+    test ecx, ecx
+    jz .zero
+    test r8d, r8d
+    jz .zero
+    mov eax, r8d
+    shl rax, 12
+    xor edx, edx
+    div rcx
+    cmp rax, 0x100000           ; refuse absurd ratios
+    ja .zero
+    pop r12
+    pop rbx
+    ret
+.zero:
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+; rbx = cursor, r12 = end; returns eax = number * 1000, clobbers edx, r9d
+.milli:
+    xor eax, eax
+.m_ws:
+    cmp rbx, r12
+    jae .m_ret
+    cmp byte [rbx], ' '
+    ja .m_int
+    inc rbx
+    jmp .m_ws
+.m_int:
+    cmp rbx, r12
+    jae .m_dot
+    movzx edx, byte [rbx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .m_dot
+    imul eax, eax, 10
+    add eax, edx
+    inc rbx
+    jmp .m_int
+.m_dot:
+    imul eax, eax, 1000
+    cmp rbx, r12
+    jae .m_ret
+    cmp byte [rbx], '.'
+    jne .m_ret
+    inc rbx
+    mov r9d, 100
+.m_frac:
+    cmp rbx, r12
+    jae .m_ret
+    test r9d, r9d
+    jz .m_ret
+    movzx edx, byte [rbx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .m_ret
+    imul edx, r9d
+    add eax, edx
+    inc rbx
+    mov edx, r9d
+    imul edx, edx, 0xCCCD       ; r9d / 10 (exact for 100, 10, 1)
+    shr edx, 19
+    mov r9d, edx
+    jmp .m_frac
+.m_ret:
+    ret
+
+; ============================================================================
 ; Internal: parse_box_shorthand(rdi=val, rsi=len, rdx=out_4_dwords, ecx=allow_signed)
 ; Parses 1..4 space-separated lengths (or "auto", respecting parens for calc/clamp!)
 ; into [top, bot, left, right]. Sets per-side CEEF_ML_AUTO / CEEF_MR_AUTO!
@@ -7554,6 +7654,13 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_min_height
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_aspect_ratio]
+    mov ecx, 12
+    call str_eq_ci
+    test eax, eax
+    jnz .do_aspect_ratio
     mov rdi, r12
     mov rsi, r13
     lea rdx, [rel cp_max_height]
@@ -11127,6 +11234,17 @@ css_parse_inline_prop:
     jmp .done
 .dh_nz:
     and dword [r8 + CE_POS_MASK], ~CEPM_HEIGHT_ZERO
+    jmp .done
+
+.do_aspect_ratio:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    call _css_parse_aspect
+    mov r8, [rel g_css_cur_ext]
+    mov [r8 + CE_ASPECT], eax
     jmp .done
 
 .do_min_height:

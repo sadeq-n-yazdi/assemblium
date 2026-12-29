@@ -12618,7 +12618,32 @@ lay_walk_node:
 .chk_expl_h:
     mov eax, [r8 + CE_HEIGHT]
     test eax, eax
+    jnz .chk_expl_h2
+    mov edx, [r8 + CE_ASPECT]  ; height:auto + aspect-ratio -> height from the box width
+    test edx, edx
     jz .chk_minmax_h
+    mov eax, [rsp + 196]        ; box_w (border box)
+    test dword [r13 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jnz .asp_mul
+    sub eax, [r13 + NODE_STYLE_P_LEFT]
+    sub eax, [r13 + NODE_STYLE_P_RIGHT]
+    sub eax, [r8 + CE_BL_W]
+    sub eax, [r8 + CE_BR_W]
+.asp_mul:
+    test eax, eax
+    jle .chk_minmax_h
+    imul eax, edx
+    shr eax, 12
+    test dword [r13 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jnz .asp_cmp
+    add eax, r9d
+.asp_cmp:
+    cmp eax, ecx                ; content taller than the ratio box still grows it (min-height:auto)
+    jle .chk_minmax_h
+    mov ecx, eax
+    jmp .chk_minmax_h
+.chk_expl_h2:
+    test eax, eax
     jg .eh_pos
     ; Percentage height (negative: -(pct * 100)): resolve against PARENT containing block height ([rsp+212])!
     neg eax
