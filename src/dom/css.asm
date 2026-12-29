@@ -317,6 +317,10 @@ cp_bottom:          db "bottom", 0
 cp_inset:           db "inset", 0
 cp_inset_inline:    db "inset-inline", 0
 cp_inset_block:     db "inset-block", 0
+cp_inset_block_start:db "inset-block-start", 0
+cp_inset_block_end: db "inset-block-end", 0
+cp_inset_inline_start:db "inset-inline-start", 0
+cp_inset_inline_end:db "inset-inline-end", 0
 cp_width:           db "width", 0
 cp_inline_size:     db "inline-size", 0
 cp_min_width:       db "min-width", 0
@@ -7542,6 +7546,35 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_inset_block
+    mov rdi, r12
+    mov rsi, r13
+    ; logical insets map to physical ones for horizontal-tb ltr (RTL would swap inline-start/end)
+    lea rdx, [rel cp_inset_block_start]
+    mov ecx, 17
+    call str_eq_ci
+    test eax, eax
+    jnz .do_top
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_inset_block_end]
+    mov ecx, 15
+    call str_eq_ci
+    test eax, eax
+    jnz .do_bottom
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_inset_inline_start]
+    mov ecx, 18
+    call str_eq_ci
+    test eax, eax
+    jnz .do_left
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_inset_inline_end]
+    mov ecx, 16
+    call str_eq_ci
+    test eax, eax
+    jnz .do_right
     mov rdi, r12
     mov rsi, r13
     lea rdx, [rel cp_overflow]

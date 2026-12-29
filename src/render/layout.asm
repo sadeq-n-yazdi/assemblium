@@ -13291,6 +13291,16 @@ lay_walk_node:
     idiv ecx
     add r9d, eax
 .rel_pos_chk:
+    ; bottom-anchored absolute/fixed box (top:auto): its height is known only now, lift it by that height
+    test dword [r13 + NODE_FLAGS], (NFLAG_POS_ABS | NFLAG_POS_FIXED)
+    jz .rel_pos_chk2
+    mov eax, [r10 + CE_POS_MASK]
+    test eax, CEPM_TOP
+    jnz .rel_pos_chk2
+    test eax, CEPM_BOTTOM
+    jz .rel_pos_chk2
+    sub r9d, [rsp + 320]
+.rel_pos_chk2:
     test dword [r13 + NODE_FLAGS], NFLAG_POS_REL
     jz .do_shift_chk
     mov eax, [r10 + CE_POS_MASK]

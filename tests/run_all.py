@@ -967,6 +967,19 @@ def test_css_aspect_ratio_block():
     assert col_h(10, 185, (51, 204, 51)) == 200, "1/1 box height"
     assert col_h(10, 390, (51, 51, 204)) == 120, "2/1 content-box + padding"
     print("[PASS] css: aspect-ratio on block boxes")
+def test_abs_bottom_and_logical_inset():
+    # An absolute box anchored with bottom/right (or inset-block-end/inset-inline-end) must sit with its
+    # bottom edge `bottom` px above the container bottom; the same box placed with top/left is the reference.
+    def page(style):
+        return ("<!DOCTYPE html><body style='margin:0'><div style='position:relative;width:200px;height:100px;background:#ddd'>"
+                f"<div style='position:absolute;width:30px;height:15px;background:#c33;{style}'></div></div>")
+    ref = _shot_html(page("top:75px;left:150px"), 300, 150)
+    assert ref.getpixel((160, 80)) == (204, 51, 51), "reference box not drawn"
+    _same(ref, _shot_html(page("bottom:10px;right:20px"), 300, 150), "bottom/right")
+    _same(ref, _shot_html(page("inset-block-end:10px;inset-inline-end:20px"), 300, 150), "inset-block-end/inset-inline-end")
+    _same(_shot_html(page("top:5px;left:7px"), 300, 150),
+          _shot_html(page("inset-block-start:5px;inset-inline-start:7px"), 300, 150), "inset-block-start/inset-inline-start")
+    print("[PASS] layout: absolute bottom/right and logical insets")
 
 
 if __name__ == "__main__":
@@ -1013,4 +1026,5 @@ if __name__ == "__main__":
     test_jpeg_progressive()
     test_grid_minmax_min_function()
     test_css_aspect_ratio_block()
+    test_abs_bottom_and_logical_inset()
     print("=== ALL TESTS PASSED ===")
